@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Temporizador de intervalos</title>
+<style>
+:root{--ink:#10130f;--panel:#ffffffa6;--idle:#eef0f3;--prep:#ffd23f;--work:#5ee08a;--rest:#8cc8ff;--round_rest:#c9b3ff;--done:#eef0f3;--num:Bahnschrift,"DIN Alternate","Roboto Condensed",system-ui,sans-serif}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--ink:#fff;--panel:#0006;--idle:#14171c;--prep:#6b4e00;--work:#0b5d2a;--rest:#0a3f73;--round_rest:#432874;--done:#14171c}}
+*{box-sizing:border-box;margin:0}
+body{min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;gap:8px;text-align:center;font-family:system-ui,sans-serif;color:var(--ink);background:var(--idle);padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom))}
+header,nav{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+button,select{font:600 1rem system-ui;color:var(--ink);background:var(--panel);border:2px solid currentColor;border-radius:8px;padding:10px 14px;cursor:pointer;max-width:100%}
+option{color:#111;background:#fff}
+main{flex:1;display:flex;flex-direction:column;justify-content:center;font-family:var(--num)}
+#phase{font-size:clamp(1.4rem,5vmin,3rem);font-weight:800}
+h1{font-size:clamp(2.2rem,9vmin,6rem);line-height:1.05}
+#clock{font-size:min(42vw,38vh);font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
+#hint{font-size:clamp(1.4rem,5vmin,3rem);font-weight:700}
+#round,#next{font-size:clamp(1.2rem,4vmin,2.4rem)}
+#toggle{min-width:11rem;font-size:1.3rem}
+</style>
+</head>
+<body>
+<header>
+  <select id="preset" aria-label="Rutina"></select>
+  <button id="mute"></button>
+  <button id="wake"></button>
+  <button id="exp">Exportar</button>
+  <button id="imp">Importar</button>
+  <input type="file" id="file" accept=".json,application/json" hidden>
+</header>
+<main>
+  <div id="phase" aria-live="polite"></div>
+  <h1 id="name"></h1>
+  <div id="clock" role="timer"></div>
+  <div id="hint"></div>
+  <div id="round"></div>
+  <div id="next"></div>
+</main>
+<nav>
+  <button id="toggle" title="Espacio"></button>
+  <button id="skip" title="N">Saltar bloque</button>
+  <button id="minus">-10 s</button>
+  <button id="plus">+10 s</button>
+  <button id="reset" title="R">Reiniciar</button>
+</nav>
+<script>
+"use strict";
+/* ---------- Motor de tiempo (sin DOM ni audio) ---------- */
+class TimerEngine {
+  constructor(now = () => performance.now()) { this.now = now; this.handlers = {}; }
+  on(event, fn) { this.handlers[event] = fn; return this; }
+  emit(event, data) { this.handlers[event]?.(data); }
+  load(routine) {
+    const steps = [{ type: 'prep', name: 'Preparate', durationSec: routine.prepSec, round: 1 }];
+    for (let n = 1; n <= routine.rounds; n++) {
+      routine.phases.forEach(p => steps.push({ ...p, round: n }));
+      if (n < routine.rounds) steps.push({ type: 'round_rest', name: 'Descanso entre rondas', durationSec: routine.roundRestSec, round: n });
+    }
+    this.steps = steps.filter(s => s.durationSec > 0);
+    this.rounds = routine.rounds;
+    this.reset();
+  }
+  get step() { return this.steps[this.index]; }
+  reset() {
+    this.status = 'idle'; this.index = 0;
+    this.left = this.step.durationSec * 1000;
+    this.change(null);
+  }
+  change(prev) {
+    this.emit('onPhaseChange', { step: this.step, prev });
+    this.emit('onTick', this.left);
+  }
+  start() {
+    if (this.status === 'running') return;
+    if (this.status === 'done') this.reset();
+    this.endTime = this.now() + this.left;
+    this.status = 'running';
+    this.emit('onTick', this.left);
+  }
+  pause() {
+    this.tick();
+    if (this.status !== 'running') return;
+    this.status = 'paused';
+    this.emit('onTick', this.left);
+  }
+  tick() {
+    if (this.status !== 'running') return;
+    const t = this.now(), prev = this.step;
+    // Cada bloque suma desde el endTime anterior: no se acumula error
+    while (t >= this.endTime) {
+      if (this.index === this.steps.length - 1) return this.finish();
+      this.endTime += this.steps[++this.index].durationSec * 1000;
+    }
+    this.left = this.endTime - t;
+    if (prev !== this.step) this.change(prev);
+    else this.emit('onTick', this.left);
+  }
+  skip() {
+    if (this.status === 'done') return;
+    const prev = this.step;
+    if (this.index === this.steps.length - 1) return this.finish();
+    this.index++;
+    this.left = this.step.durationSec * 1000;
+    this.endTime = this.now() + this.left;
+    this.change(prev);
+  }
+  adjust(sec) {
+    this.tick();
+    if (this.status === 'done') return;
+    this.left = Math.max(Math.min(this.left, 1000), this.left + sec * 1000);
+    this.endTime = this.now() + this.left;
+    this.emit('onTick', this.left);
+  }
+  finish() { this.status = 'done'; this.left = 0; this.emit('onComplete'); }
+}
+
+/* ---------- Presets y persistencia ---------- */
+const work = (id, name, durationSec, repsHint, side) => ({ id, name, type: 'work', durationSec, repsHint, side });
+const rest = (id, durationSec) => ({ id, name: 'Pausa', type: 'rest', durationSec });
+const BASE = { name: 'Circuito Casa Base (3 rondas)', rounds: 3, prepSec: 5, roundRestSec: 45, phases: [
+  work('jj', 'Jumping Jacks', 40, 'Ritmo parejo'), rest('jj_rest', 15),
+  work('sq', 'Sentadilla con Pausa', 40, '12-16 reps · 1s abajo'), rest('sq_rest', 25),
+  work('pu', 'Flexiones de Brazo', 40, '8-14 reps · RIR 1-2'), rest('pu_rest', 30),
+  work('mc', 'Mountain Climbers', 35, 'Cadera estable'), rest('mc_rest', 20),
+  work('pl_f', 'Plancha Frontal', 35, 'Antebrazos'),
+  work('pl_l', 'Plancha Lateral (Izq.)', 25, undefined, 'left'),
+  work('pl_r', 'Plancha Lateral (Der.)', 25, undefined, 'right')
+] };
+const DEFAULTS = [
+  BASE,
+  { ...BASE, name: 'Día Pesado (1 ronda)', rounds: 1 },
+  { ...BASE, name: 'Sin Salto / Poco Piso', phases: BASE.phases.map(p =>
+    p.id === 'jj' ? work('step', 'Paso Lateral con Braceo', 40, 'Sin salto') :
+    p.id === 'mc' ? { ...p, repsHint: 'Paso a paso, cadera estable' } : p) }
+];
+const KEY = 'intervalos.v1';
+const valid = r => r && typeof r.name === 'string' && Number.isInteger(r.rounds) && r.rounds > 0 && r.rounds <= 50 &&
+  r.prepSec >= 0 && r.roundRestSec >= 0 && Array.isArray(r.phases) && r.phases.length > 0 &&
+  r.phases.every(p => p && typeof p.name === 'string' && ['work', 'rest'].includes(p.type) && Number(p.durationSec) > 0);
+let store = { presets: DEFAULTS, sel: 0, mute: false, wake: true };
+try {
+  const saved = JSON.parse(localStorage.getItem(KEY));
+  if (saved?.presets?.length && saved.presets.every(valid)) store = { ...store, ...saved };
+} catch {}
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(store)); } catch {} };
+
+/* ---------- Audio ---------- */
+let ac;
+function unlockAudio() {
+  try { ac ??= new (window.AudioContext || window.webkitAudioContext)(); ac.resume(); } catch {}
+}
+function tone(freq, at = 0, dur = .15, vol = .5, type = 'sine') {
+  if (!ac || store.mute) return;
+  const t = ac.currentTime + at, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + .01);
+  g.gain.exponentialRampToValueAtTime(.0001, t + dur);
+  o.connect(g).connect(ac.destination);
+  o.start(t); o.stop(t + dur + .02);
+}
+const SFX = {
+  count: () => tone(600, 0, .1),
+  work: () => { tone(523); tone(1047, .17, .4); },
+  rest: () => tone(330, 0, .7, .4, 'triangle'),
+  side: () => { tone(880, 0, .14, .3, 'square'); tone(880, .22, .14, .3, 'square'); },
+  done: () => [784, 659, 523, 1047].forEach((f, i) => tone(f, i * .22, i === 3 ? .9 : .2))
+};
+
+/* ---------- Wake Lock (si no está disponible, no hace nada) ---------- */
+let lockRef = null;
+async function syncLock() {
+  try {
+    if (store.wake && !document.hidden) {
+      if (!lockRef || lockRef.released) lockRef = await navigator.wakeLock.request('screen');
+    } else { await lockRef?.release(); lockRef = null; }
+  } catch {}
+}
+
+/* ---------- Interfaz ---------- */
+const $ = id => document.getElementById(id);
+const engine = new TimerEngine();
+const LABEL = { prep: 'PREPARACIÓN', work: 'TRABAJO', rest: 'DESCANSO', round_rest: 'DESCANSO' };
+let beeped = 0;
+const paint = (key, label) => { document.body.style.background = `var(--${key})`; $('phase').textContent = label; };
+
+engine.on('onPhaseChange', ({ step, prev }) => {
+  beeped = 0;
+  const next = engine.steps.slice(engine.index + 1).find(s => s.type === 'work');
+  $('name').textContent = step.name;
+  $('hint').textContent = step.repsHint || (step.side ? `Lado ${step.side === 'left' ? 'izquierdo' : 'derecho'}` : '');
+  $('round').textContent = `Ronda ${step.round} de ${engine.rounds}`;
+  $('next').textContent = next ? `Próximo: ${next.name}${next.repsHint ? ' (' + next.repsHint + ')' : ''}` : 'Último ejercicio';
+  if (prev && engine.status === 'running') {
+    if (prev.side && step.side && prev.side !== step.side) SFX.side();
+    else if (step.type === 'work') SFX.work();
+    else SFX.rest();
+  }
+}).on('onTick', ms => {
+  const s = Math.ceil(ms / 1000), type = engine.step.type;
+  $('clock').textContent = s < 60 ? s : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  paint(type, LABEL[type] + (engine.status === 'paused' ? ' (en pausa)' : ''));
+  $('toggle').textContent = { idle: 'Iniciar', running: 'Pausar', paused: 'Reanudar' }[engine.status];
+  if (engine.status === 'running' && (type === 'prep' || type === 'work') && s >= 1 && s <= 3 && s !== beeped) {
+    beeped = s; SFX.count();
+  }
+}).on('onComplete', () => {
+  paint('done', 'SESIÓN COMPLETA');
+  $('name').textContent = '¡Terminaste!';
+  $('clock').textContent = '✓';
+  $('hint').textContent = $('next').textContent = '';
+  $('toggle').textContent = 'Repetir';
+  SFX.done();
+});
+
+function labels() {
+  $('mute').textContent = store.mute ? 'Sonido: no' : 'Sonido: sí';
+  $('wake').textContent = store.wake ? 'Pantalla activa: sí' : 'Pantalla activa: no';
+}
+function loadPresets() {
+  if (!store.presets[store.sel]) store.sel = 0;
+  $('preset').replaceChildren(...store.presets.map((p, i) => new Option(p.name, i)));
+  $('preset').value = store.sel;
+  engine.load(store.presets[store.sel]);
+}
+function toggle() {
+  if (engine.status === 'running') return engine.pause();
+  unlockAudio(); syncLock(); engine.start();
+}
+
+$('toggle').onclick = toggle;
+$('skip').onclick = () => engine.skip();
+$('reset').onclick = () => engine.reset();
+$('minus').onclick = () => engine.adjust(-10);
+$('plus').onclick = () => engine.adjust(10);
+$('mute').onclick = () => { store.mute = !store.mute; save(); labels(); };
+$('wake').onclick = () => { store.wake = !store.wake; save(); labels(); syncLock(); };
+$('preset').onchange = e => { store.sel = +e.target.value; save(); engine.load(store.presets[store.sel]); e.target.blur(); };
+$('exp').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(store, null, 2)], { type: 'application/json' }));
+  a.download = 'intervalos.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+$('imp').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  try {
+    const data = JSON.parse(await e.target.files[0].text());
+    const list = data.presets || [data];   // copia completa o una sola rutina
+    if (!list.length || !list.every(valid)) throw new Error();
+    list.forEach(r => {
+      const i = store.presets.findIndex(p => p.name === r.name);
+      if (i < 0) store.sel = store.presets.push(r) - 1;
+      else { store.presets[i] = r; store.sel = i; }
+    });
+    if (data.presets) { store.mute = !!data.mute; store.wake = !!data.wake; }
+    save(); loadPresets(); labels();
+  } catch { $('next').textContent = 'No se pudo importar: el JSON no es una rutina válida'; }
+  e.target.value = '';
+};
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.tagName === 'SELECT') return;
+  const action = { Space: toggle, KeyN: () => engine.skip(), KeyR: () => engine.reset() }[e.code];
+  if (action) { e.preventDefault(); if (!e.repeat) action(); }
+});
+addEventListener('keyup', e => { if (e.code === 'Space' && e.target.tagName === 'BUTTON') e.preventDefault(); });
+
+// El intervalo solo refresca; el tiempo sale de performance.now().
+// El Worker ayuda a que los avisos no se atrasen con la pestaña oculta.
+const tick = () => engine.tick();
+setInterval(tick, 100);
+try { new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(0),100)'], { type: 'text/javascript' }))).onmessage = tick; } catch {}
+document.addEventListener('visibilitychange', () => { tick(); syncLock(); });
+
+labels();
+loadPresets();
+</script>
+</body>
+</html>
